@@ -1,0 +1,23 @@
+[package]
+name = "bgustinfer"
+version = "0.1.0"
+edition = "2021"
+description = "Stand-Alone & Embedded High-Performance Native LLM Inference & Fine-Tuning Engine in Rust"
+
+[dependencies]
+bgust-common = { path = "../bgust-common" }
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1.36", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.11", features = ["json", "stream"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1.0"
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+utoipa = { version = "4", features = ["axum_extras"] }
+utoipa-swagger-ui = { version = "7", features = ["axum"] }
+async-stream = "0.3"
+futures-util = "0.3"
+libloading = "0.8"
+clap = { version = "4.4", features = ["derive"] }
