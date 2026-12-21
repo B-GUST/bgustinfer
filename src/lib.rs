@@ -1,13 +1,18 @@
 pub mod engine;
+#[cfg(feature = "native-ffi")]
 pub mod ffi;
 pub mod minio;
 pub mod paged_attention;
 pub mod radix_cache;
 pub mod server;
 
-pub use engine::{ChatMessage, ChatCompletionRequest, ChatCompletionResponse, InferenceEngine};
+pub use engine::{
+    validate_backend_url, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ChatStreamHandle,
+    InferenceEngine,
+};
+#[cfg(feature = "native-ffi")]
 pub use ffi::NativeLlamaBackend;
 pub use minio::{MinioModelInfo, MinioModelRegistry};
-pub use paged_attention::PagedKvCache;
+pub use paged_attention::{KvBlockGuard, PagedKvCache};
 pub use radix_cache::RadixAttentionTree;
 pub use server::run_server;

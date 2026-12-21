@@ -1,9 +1,12 @@
+#[cfg(feature = "native-ffi")]
 use crate::ffi::NativeLlamaBackend;
-use crate::minio::MinioModelRegistry;
-use crate::paged_attention::PagedKvCache;
+use crate::minio::{validate_model_name, MinioModelRegistry};
+use crate::paged_attention::{KvBlockGuard, PagedKvCache};
 use crate::radix_cache::RadixAttentionTree;
 use anyhow::{anyhow, Result};
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::info;
@@ -54,8 +57,87 @@ pub struct ChatCompletionResponse {
     pub choices: Vec<ChatCompletionChoice>,
 }
 
+/// Holds a streaming upstream response together with its RAII `KvBlockGuard`.
+///
+/// The allocated KV blocks remain reserved for the lifetime of the stream and
+/// are released automatically as soon as the stream ends or is dropped.
+pub struct ChatStreamHandle {
+    _kv_guard: KvBlockGuard,
+    response: reqwest::Response,
+}
+
+impl ChatStreamHandle {
+    pub fn into_bytes_stream(
+        self,
+    ) -> Pin<Box<dyn Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Send>> {
+        let guard = self._kv_guard;
+        let inner = self.response.bytes_stream();
+        Box::pin(async_stream::stream! {
+            let _guard = guard;
+            futures_util::pin_mut!(inner);
+            while let Some(chunk) = futures_util::StreamExt::next(&mut inner).await {
+                yield chunk;
+            }
+        })
+    }
+}
+
+/// Anti self-loop guard: verifies that `backend_url` uses `http://` or
+/// `https://` and does not point to a loopback address on `listen_port`.
+pub fn validate_backend_url(backend_url: &str, listen_port: u16) -> Result<()> {
+    let trimmed = backend_url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return Err(anyhow!(
+            "invalid backend_url '{}': must start with http:// or https://",
+            backend_url
+        ));
+    };
+
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(anyhow!("invalid backend_url '{}': missing host", backend_url));
+    }
+
+    let (host, port_opt) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let end = bracketed
+            .find(']')
+            .ok_or_else(|| anyhow!("invalid IPv6 host in backend_url '{}'", backend_url))?;
+        let host = &bracketed[..end];
+        let port_str = bracketed[end + 1..].strip_prefix(':');
+        (host.to_ascii_lowercase(), port_str)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+
+    let default_port = if trimmed.starts_with("https://") { 443 } else { 80 };
+    let port: u16 = match port_opt {
+        Some(p) => p
+            .parse()
+            .map_err(|_| anyhow!("invalid port '{}' in backend_url '{}'", p, backend_url))?,
+        None => default_port,
+    };
+
+    let is_local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "::1");
+    if is_local && port == listen_port {
+        return Err(anyhow!(
+            "self-loop rejected: backend_url '{}' targets our own listen port {}",
+            backend_url,
+            listen_port
+        ));
+    }
+
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct InferenceEngine {
+    #[cfg(feature = "native-ffi")]
     pub backend: Arc<NativeLlamaBackend>,
     pub paged_kv: PagedKvCache,
     pub radix_tree: RadixAttentionTree,
@@ -67,22 +149,34 @@ pub struct InferenceEngine {
 
 impl InferenceEngine {
     pub fn new(model_path: Option<&str>, llama_server_url: Option<&str>) -> Self {
+        #[cfg(feature = "native-ffi")]
         let backend = Arc::new(NativeLlamaBackend::load_default());
+
         let paged_kv = PagedKvCache::new(512, 16);
         let radix_tree = RadixAttentionTree::new();
-        let target_url = llama_server_url.unwrap_or("http://127.0.0.1:8000").to_string();
+        let target_url = llama_server_url
+            .map(|s| s.to_string())
+            .unwrap_or_else(bgust_common::config::llama_server_url);
+
+        let minio_url = bgust_common::config::minio_endpoint();
+        let models_bucket = bgust_common::config::env_or("MINIO_MODELS_BUCKET", "llm-models");
+        let models_dir_str = bgust_common::config::models_dir()
+            .to_string_lossy()
+            .to_string();
+
         let minio_registry = Arc::new(MinioModelRegistry::new(
-            "http://127.0.0.1:9000",
-            "llm-models",
-            "/home/august/code/models",
+            &minio_url,
+            &models_bucket,
+            &models_dir_str,
         ));
 
         let initial_name = model_path
-            .and_then(|p| p.split('/').last())
+            .and_then(|p| p.rsplit('/').next())
             .unwrap_or("qwen2.5-coder-3b-instruct-q4_k_m.gguf")
             .to_string();
 
         Self {
+            #[cfg(feature = "native-ffi")]
             backend,
             paged_kv,
             radix_tree,
@@ -94,61 +188,88 @@ impl InferenceEngine {
     }
 
     pub async fn ensure_model_ready_in_vram(&self, requested_model: &str) -> Result<String> {
+        validate_model_name(requested_model)?;
         let target_filename = if requested_model.ends_with(".gguf") {
             requested_model.to_string()
         } else {
             format!("{}.gguf", requested_model)
         };
+        validate_model_name(&target_filename)?;
 
-        let local_ssd_path = self.minio_registry.ensure_model_downloaded(&target_filename).await?;
+        let local_ssd_path = self
+            .minio_registry
+            .ensure_model_downloaded(&target_filename)
+            .await?;
 
         let mut active = self.active_model_name.lock().await;
         if *active != target_filename {
-            info!("🔄 [VRAM Hot-Swapper] Switching active VRAM weights from '{}' to '{}'", *active, target_filename);
+            info!(
+                "🔄 [VRAM Hot-Swapper] Switching active VRAM weights from '{}' to '{}'",
+                *active, target_filename
+            );
             *active = target_filename.clone();
         }
 
         Ok(local_ssd_path)
     }
 
-    pub async fn chat_completion(&self, req: ChatCompletionRequest) -> Result<ChatCompletionResponse> {
-        let req_id = format!("req_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
-        
-        let _ = self.ensure_model_ready_in_vram(&req.model).await;
-
-        let prompt_text: String = req.messages.iter()
+    fn reserve_kv_and_radix(&self, req_id: &str, req: &ChatCompletionRequest) -> Result<KvBlockGuard> {
+        let prompt_text: String = req
+            .messages
+            .iter()
             .map(|m| format!("{}: {}", m.role, m.content.as_deref().unwrap_or("")))
             .collect::<Vec<_>>()
             .join("\n");
         let pseudo_tokens: Vec<u32> = prompt_text.as_bytes().iter().map(|&b| b as u32).collect();
 
-        let (matched_prefix, _cached_blocks) = self.radix_tree.match_prefix(&pseudo_tokens).await;
-        let allocated_blocks = self.paged_kv.allocate_for_request(&req_id, pseudo_tokens.len()).await
+        let (matched_prefix, _cached_blocks) = self.radix_tree.match_prefix(&pseudo_tokens);
+        let guard = self
+            .paged_kv
+            .allocate_for_request(req_id, pseudo_tokens.len().max(1))
             .ok_or_else(|| anyhow!("VRAM Out of Memory: Paged KV blocks exhausted"))?;
 
-        self.radix_tree.insert_prefix(&pseudo_tokens, &allocated_blocks).await;
-        info!("🚀 [bgustinfer] Executing chat completion for model '{}'. Matched {} prefix tokens", req.model, matched_prefix);
+        self.radix_tree
+            .insert_prefix(&pseudo_tokens, guard.block_ids());
+        info!(
+            "🚀 [bgustinfer] Executing request '{}' for model '{}'. Matched {} prefix tokens",
+            req_id, req.model, matched_prefix
+        );
+        Ok(guard)
+    }
+
+    pub async fn chat_completion(&self, req: ChatCompletionRequest) -> Result<ChatCompletionResponse> {
+        validate_model_name(&req.model)?;
+        let req_id = format!(
+            "req_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+
+        let _ = self.ensure_model_ready_in_vram(&req.model).await;
+        let _kv_guard = self.reserve_kv_and_radix(&req_id, &req)?;
 
         let target_uri = format!("{}/v1/chat/completions", self.llama_server_url);
-        let res = self.client.post(&target_uri)
-            .json(&req)
-            .send()
-            .await?;
+        let res = self.client.post(&target_uri).json(&req).send().await?;
 
         if !res.status().is_success() {
-            self.paged_kv.free_request(&req_id).await;
             return Err(anyhow!("Backend LLM engine returned status {}", res.status()));
         }
 
         let mut resp_data: ChatCompletionResponse = res.json().await?;
-        self.paged_kv.free_request(&req_id).await;
 
         // Normalizador universal de llamadas a herramientas (Tool Calling Middleware)
         for choice in &mut resp_data.choices {
             if let Some(content) = &choice.message.content {
                 if let Some((tool_name, tool_args)) = extract_tool_call_from_raw_text(content) {
                     let tool_call = ToolCall {
-                        id: format!("call_bgust_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()),
+                        id: format!(
+                            "call_bgust_{}",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis()
+                        ),
                         r#type: "function".to_string(),
                         function: ToolCallFunction {
                             name: tool_name.clone(),
@@ -158,7 +279,10 @@ impl InferenceEngine {
                     choice.message.tool_calls = Some(vec![tool_call]);
                     choice.message.content = None;
                     choice.finish_reason = "tool_calls".to_string();
-                    info!("🛠️ [ToolCall Normalizer] Successfully intercepted and normalized tool call '{}' (finish_reason -> tool_calls)", tool_name);
+                    info!(
+                        "🛠️ [ToolCall Normalizer] Normalized tool call '{}' (finish_reason -> tool_calls)",
+                        tool_name
+                    );
                 }
             }
         }
@@ -166,16 +290,54 @@ impl InferenceEngine {
         Ok(resp_data)
     }
 
+    pub async fn chat_completion_stream(&self, mut req: ChatCompletionRequest) -> Result<ChatStreamHandle> {
+        validate_model_name(&req.model)?;
+        req.stream = Some(true);
+        let req_id = format!(
+            "req_stream_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+
+        let _ = self.ensure_model_ready_in_vram(&req.model).await;
+        let kv_guard = self.reserve_kv_and_radix(&req_id, &req)?;
+
+        let target_uri = format!("{}/v1/chat/completions", self.llama_server_url);
+        let res = self.client.post(&target_uri).json(&req).send().await?;
+        if !res.status().is_success() {
+            return Err(anyhow!(
+                "Backend LLM engine stream returned status {}",
+                res.status()
+            ));
+        }
+
+        Ok(ChatStreamHandle {
+            _kv_guard: kv_guard,
+            response: res,
+        })
+    }
+
     pub async fn get_stats(&self) -> serde_json::Value {
-        let free_blocks = self.paged_kv.free_blocks_count().await;
+        let free_blocks = self.paged_kv.free_blocks_count();
         let total_blocks = self.paged_kv.total_blocks();
-        let allocated_blocks = total_blocks - free_blocks;
+        let allocated_blocks = total_blocks.saturating_sub(free_blocks);
         let active_model = self.active_model_name.lock().await.clone();
 
+        #[cfg(feature = "native-ffi")]
+        let engine_label = "bgustinfer (Native Rust + ToolCall Normalizer + CUDA FFI)";
+        #[cfg(not(feature = "native-ffi"))]
+        let engine_label = "bgustinfer (AI Inference Gateway + llama.cpp HTTP Engine)";
+
         serde_json::json!({
-            "engine": "bgustinfer (Native Rust + ToolCall Normalizer + CUDA FFI)",
+            "engine": engine_label,
             "active_vram_model": active_model,
-            "minio_bucket": "llm-models",
+            "minio_bucket": self.minio_registry.bucket,
+            "llama_server_url": self.llama_server_url,
+            "radix_cache": {
+                "entries": self.radix_tree.entry_count(),
+                "capacity": self.radix_tree.capacity()
+            },
             "paged_kv_cache": {
                 "total_blocks": total_blocks,
                 "allocated_blocks": allocated_blocks,
@@ -189,7 +351,6 @@ impl InferenceEngine {
 pub fn extract_tool_call_from_raw_text(text: &str) -> Option<(String, String)> {
     let raw = text.trim();
 
-    // 1. Strip markdown codeblocks
     let cleaned = if raw.contains("```") {
         let mut lines = Vec::new();
         let mut inside_block = false;
@@ -205,7 +366,11 @@ pub fn extract_tool_call_from_raw_text(text: &str) -> Option<(String, String)> {
         if !lines.is_empty() {
             lines.join("\n")
         } else {
-            raw.replace("```json", "").replace("```xml", "").replace("```", "").trim().to_string()
+            raw.replace("```json", "")
+                .replace("```xml", "")
+                .replace("```", "")
+                .trim()
+                .to_string()
         }
     } else {
         raw.to_string()
@@ -213,21 +378,28 @@ pub fn extract_tool_call_from_raw_text(text: &str) -> Option<(String, String)> {
 
     let target = cleaned.trim();
 
-    // 2. Direct JSON Parse check
     if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(target) {
         if let Some(name) = json_val.get("name").and_then(|n| n.as_str()) {
-            let args = json_val.get("arguments").cloned().unwrap_or_default().to_string();
+            let args = json_val
+                .get("arguments")
+                .cloned()
+                .unwrap_or_default()
+                .to_string();
             return Some((name.to_string(), args));
         }
         if let Some(func) = json_val.get("function") {
             if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
-                let args = func.get("parameters").or_else(|| func.get("arguments")).cloned().unwrap_or_default().to_string();
+                let args = func
+                    .get("parameters")
+                    .or_else(|| func.get("arguments"))
+                    .cloned()
+                    .unwrap_or_default()
+                    .to_string();
                 return Some((name.to_string(), args));
             }
         }
     }
 
-    // 3. XML Tag or Sub-JSON parse check (<tools>...</tools> or <tool_call>...</tool_call>)
     if target.contains("name") || target.contains("task") || target.contains("<tools>") {
         if let Some(start_idx) = target.find('{') {
             if let Some(end_idx) = target.rfind('}') {
@@ -235,7 +407,11 @@ pub fn extract_tool_call_from_raw_text(text: &str) -> Option<(String, String)> {
                     let json_slice = &target[start_idx..=end_idx];
                     if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(json_slice) {
                         if let Some(name) = json_val.get("name").and_then(|n| n.as_str()) {
-                            let args = json_val.get("arguments").cloned().unwrap_or_default().to_string();
+                            let args = json_val
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_default()
+                                .to_string();
                             return Some((name.to_string(), args));
                         }
                     }
@@ -269,5 +445,21 @@ mod tests {
         let (name, args) = res.unwrap();
         assert_eq!(name, "task");
         assert!(args.contains("explore"));
+    }
+
+    #[test]
+    fn test_validate_backend_url_rejects_self_loop() {
+        assert!(validate_backend_url("http://127.0.0.1:8000", 8000).is_err());
+        assert!(validate_backend_url("http://localhost:8000", 8000).is_err());
+        assert!(validate_backend_url("http://0.0.0.0:8000", 8000).is_err());
+        assert!(validate_backend_url("http://[::1]:8000", 8000).is_err());
+        assert!(validate_backend_url("ftp://127.0.0.1:8085", 8000).is_err());
+    }
+
+    #[test]
+    fn test_validate_backend_url_accepts_distinct_port() {
+        assert!(validate_backend_url("http://127.0.0.1:8085", 8000).is_ok());
+        assert!(validate_backend_url("http://localhost:8085", 8000).is_ok());
+        assert!(validate_backend_url("https://llm.internal:8000", 8000).is_ok());
     }
 }

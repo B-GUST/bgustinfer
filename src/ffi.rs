@@ -76,14 +76,19 @@ pub struct NativeLlamaBackend {
 
 impl NativeLlamaBackend {
     pub fn load_default() -> Self {
-        let possible_paths = [
-            "/home/august/code/llama.cpp/build/bin/libllama.so",
-            "/usr/local/lib/libllama.so",
-            "libllama.so",
-        ];
+        let mut possible_paths: Vec<String> = Vec::new();
+        if let Ok(env_path) = std::env::var("LLAMA_LIB_PATH") {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                possible_paths.push(trimmed.to_string());
+            }
+        }
+        possible_paths.push("/usr/local/lib/libllama.so".to_string());
+        possible_paths.push("libllama.so".to_string());
 
         for p in &possible_paths {
-            if Path::new(p).exists() {
+            let is_bare_name = !p.contains('/');
+            if is_bare_name || Path::new(p).exists() {
                 unsafe {
                     match Library::new(p) {
                         Ok(lib) => {

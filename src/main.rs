@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use bgustinfer::engine::InferenceEngine;
+use bgustinfer::engine::{validate_backend_url, InferenceEngine};
 use bgustinfer::server::run_server;
 
 #[derive(Parser, Debug)]
@@ -15,7 +15,7 @@ struct Args {
     #[arg(short, long)]
     model: Option<String>,
 
-    #[arg(long, default_value = "http://127.0.0.1:8000")]
+    #[arg(long, default_value = "http://127.0.0.1:8085")]
     backend_url: String,
 }
 
@@ -27,7 +27,13 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
 
+    // Anti self-loop guard: refuse to start if the backend points at our own
+    // listen port, otherwise every inference request would recurse into this
+    // same server and stack overflow.
+    validate_backend_url(&args.backend_url, args.port)?;
+
     info!("⚡ Starting bgustinfer engine (Standalone CLI mode)");
+    info!("🔗 Upstream llama.cpp backend: {}", args.backend_url);
     if let Some(m) = &args.model {
         info!("📦 Target GGUF Model: {}", m);
     }
