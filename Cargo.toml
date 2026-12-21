@@ -6,6 +6,8 @@ description = "Stand-Alone & Embedded High-Performance Native LLM Inference & Fi
 
 [dependencies]
 bgust-common = { path = "../bgust-common" }
+bgustssm = { path = "../bgustssm" }
+tokenizers = "0.19"
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1.36", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -27,3 +29,6 @@ default = []
 # Native llama.cpp FFI (dlopen of libllama.so). Off by default: the FFI layer is
 # dead code unless explicitly enabled at build time.
 native-ffi = []
+
+[dev-dependencies]
+tempfile = "3.27"

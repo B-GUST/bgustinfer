@@ -400,4 +400,151 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn test_router_serves_native_quantized_bssm_end_to_end() {
+        use bgustssm::{
+            quantize_bssm_file, write_bssm_file, DType, ModelArch, ModelConfig, TensorInput,
+            FLAG_TIED_EMBEDDINGS,
+        };
+
+        let d_model = 32usize;
+        let expand = 2usize;
+        let d_inner = d_model * expand;
+        let d_state = 8usize;
+        let d_conv = 4usize;
+        let dt_rank = 32usize;
+        let vocab_size = 64usize;
+
+        let f32_bytes = |len: usize, seed: f32| -> Vec<u8> {
+            (0..len)
+                .flat_map(|i| (((i as f32 * 0.11 + seed).sin()) * 0.1).to_le_bytes())
+                .collect()
+        };
+        let ones = |len: usize| -> Vec<u8> {
+            vec![1.0f32; len]
+                .into_iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
+
+        let cfg = ModelConfig {
+            arch: ModelArch::Mamba2,
+            quant: DType::F32,
+            n_layers: 1,
+            d_model: d_model as u32,
+            d_state: d_state as u32,
+            d_conv: d_conv as u32,
+            expand: expand as u32,
+            n_heads: 4,
+            vocab_size: vocab_size as u32,
+            flags: FLAG_TIED_EMBEDDINGS,
+        };
+        let owned: Vec<(&str, Vec<u64>, Vec<u8>)> = vec![
+            (
+                "backbone.embeddings.weight",
+                vec![vocab_size as u64, d_model as u64],
+                f32_bytes(vocab_size * d_model, 0.1),
+            ),
+            ("backbone.norm_f.weight", vec![d_model as u64], ones(d_model)),
+            (
+                "backbone.layers.0.norm.weight",
+                vec![d_model as u64],
+                ones(d_model),
+            ),
+            (
+                "backbone.layers.0.mixer.in_proj.weight",
+                vec![(2 * d_inner) as u64, d_model as u64],
+                f32_bytes(2 * d_inner * d_model, 0.2),
+            ),
+            (
+                "backbone.layers.0.mixer.conv1d.weight",
+                vec![d_inner as u64, d_conv as u64],
+                f32_bytes(d_inner * d_conv, 0.3),
+            ),
+            (
+                "backbone.layers.0.mixer.x_proj.weight",
+                vec![(dt_rank + 2 * d_state) as u64, d_inner as u64],
+                f32_bytes((dt_rank + 2 * d_state) * d_inner, 0.4),
+            ),
+            (
+                "backbone.layers.0.mixer.dt_proj.weight",
+                vec![d_inner as u64, dt_rank as u64],
+                f32_bytes(d_inner * dt_rank, 0.5),
+            ),
+            (
+                "backbone.layers.0.mixer.A_log",
+                vec![d_inner as u64, d_state as u64],
+                f32_bytes(d_inner * d_state, 0.6),
+            ),
+            (
+                "backbone.layers.0.mixer.out_proj.weight",
+                vec![d_model as u64, d_inner as u64],
+                f32_bytes(d_model * d_inner, 0.7),
+            ),
+        ];
+
+        let f32_tmp = tempfile::NamedTempFile::new().unwrap();
+        let inputs: Vec<TensorInput<'_>> = owned
+            .iter()
+            .map(|(n, sh, d)| TensorInput {
+                name: n,
+                dtype: DType::F32,
+                shape: sh,
+                data: d,
+            })
+            .collect();
+        write_bssm_file(f32_tmp.path(), &cfg, &inputs).unwrap();
+
+        let q4_tmp = tempfile::NamedTempFile::new().unwrap();
+        quantize_bssm_file(f32_tmp.path(), q4_tmp.path(), DType::Q4_0).unwrap();
+
+        let engine = Arc::new(
+            InferenceEngine::with_bssm(q4_tmp.path().to_str().unwrap(), None).unwrap(),
+        );
+        let app = create_router(engine);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let token = bgust_common::auth::create_jwt("ssm-user").unwrap();
+
+        // 1. Check /v1/infer/stats reports native bgustssm + O(1) arena + SIMD backend
+        let stats: serde_json::Value = client
+            .get(format!("http://{addr}/v1/infer/stats"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats["ssm"]["quant"], "Q4_0");
+        assert!(stats["ssm"]["o1_state_arena_bytes"].as_u64().unwrap() > 0);
+
+        // 2. Check /v1/chat/completions executes in-process with zero llama-server
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "model": "q4_test",
+                "messages": [{"role": "user", "content": "hello ssm"}],
+                "max_tokens": 4,
+                "temperature": 0.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("tokens:["));
+
+        server.abort();
+    }
 }

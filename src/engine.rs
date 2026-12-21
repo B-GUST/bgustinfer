@@ -136,9 +136,20 @@ pub fn validate_backend_url(backend_url: &str, listen_port: u16) -> Result<()> {
 }
 
 #[derive(Clone)]
+pub struct SsmNativeBackend {
+    pub model: Arc<Mutex<bgustssm::MambaModel>>,
+    pub tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    pub model_name: String,
+    pub arena_bytes: usize,
+    pub arch: bgustssm::ModelArch,
+    pub quant: bgustssm::DType,
+}
+
+#[derive(Clone)]
 pub struct InferenceEngine {
     #[cfg(feature = "native-ffi")]
     pub backend: Arc<NativeLlamaBackend>,
+    pub ssm_backend: Option<SsmNativeBackend>,
     pub paged_kv: PagedKvCache,
     pub radix_tree: RadixAttentionTree,
     pub active_model_name: Arc<Mutex<String>>,
@@ -178,6 +189,7 @@ impl InferenceEngine {
         Self {
             #[cfg(feature = "native-ffi")]
             backend,
+            ssm_backend: None,
             paged_kv,
             radix_tree,
             active_model_name: Arc::new(Mutex::new(initial_name)),
@@ -185,6 +197,125 @@ impl InferenceEngine {
             client: reqwest::Client::new(),
             llama_server_url: target_url,
         }
+    }
+
+    /// Construct an `InferenceEngine` backed directly by the native Rust+C11
+    /// `bgustssm` engine in-process (zero external `llama-server` required).
+    pub fn with_bssm(bssm_path: &str, tokenizer_path: Option<&str>) -> Result<Self> {
+        let bssm_file = bgustssm::BssmFile::open(bssm_path, true)?;
+        let model = bgustssm::MambaModel::from_bssm(bssm_file)?;
+        let arena_bytes = model.arena().memory_bytes();
+        let arch = model.config().arch;
+        let quant = model.config().quant;
+        let tokenizer = match tokenizer_path {
+            Some(p) => Some(Arc::new(
+                tokenizers::Tokenizer::from_file(p)
+                    .map_err(|e| anyhow!("failed to load tokenizer '{p}': {e}"))?,
+            )),
+            None => None,
+        };
+        let model_name = std::path::Path::new(bssm_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bgustssm.bssm")
+            .to_string();
+
+        let mut engine = Self::new(Some(&model_name), None);
+        engine.ssm_backend = Some(SsmNativeBackend {
+            model: Arc::new(Mutex::new(model)),
+            tokenizer,
+            model_name,
+            arena_bytes,
+            arch,
+            quant,
+        });
+        Ok(engine)
+    }
+
+    async fn chat_completion_native_ssm(
+        &self,
+        ssm: &SsmNativeBackend,
+        req: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse> {
+        let prompt_text: String = req
+            .messages
+            .iter()
+            .map(|m| format!("{}: {}", m.role, m.content.as_deref().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let max_tokens = req.max_tokens.unwrap_or(32).min(1024);
+        let temperature = req.temperature.unwrap_or(0.0);
+
+        let mut model = ssm.model.lock().await;
+        let vocab_size = model.config().vocab_size;
+
+        let prompt_ids: Vec<u32> = if let Some(tok) = &ssm.tokenizer {
+            tok.encode(prompt_text.as_str(), true)
+                .map_err(|e| anyhow!("tokenizer encode error: {e}"))?
+                .get_ids()
+                .iter()
+                .map(|&id| id % vocab_size)
+                .collect()
+        } else {
+            let mut bytes: Vec<u32> = prompt_text
+                .bytes()
+                .map(|b| (b as u32) % vocab_size)
+                .collect();
+            if bytes.is_empty() {
+                bytes.push(1 % vocab_size);
+            }
+            bytes
+        };
+
+        model.reset();
+        let mut sampler = bgustssm::Sampler::new(
+            42,
+            bgustssm::SamplingParams {
+                temperature,
+                top_p: 0.9,
+            },
+        );
+        let mut next_tok = 0u32;
+        for &id in &prompt_ids {
+            let logits = model.forward_token(id)?;
+            next_tok = sampler.sample(logits)?;
+        }
+
+        let mut generated_ids = Vec::with_capacity(max_tokens);
+        for _ in 0..max_tokens {
+            generated_ids.push(next_tok);
+            let logits = model.forward_token(next_tok)?;
+            next_tok = sampler.sample(logits)?;
+        }
+        drop(model);
+
+        let text = if let Some(tok) = &ssm.tokenizer {
+            tok.decode(&generated_ids, true)
+                .map_err(|e| anyhow!("tokenizer decode error: {e}"))?
+        } else {
+            format!("tokens:{generated_ids:?}")
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Ok(ChatCompletionResponse {
+            id: format!("chatcmpl-bssm-{now}"),
+            object: "chat.completion".to_string(),
+            created: now,
+            model: ssm.model_name.clone(),
+            choices: vec![ChatCompletionChoice {
+                index: 0,
+                message: ChatMessage {
+                    role: "assistant".to_string(),
+                    content: Some(text),
+                    tool_calls: None,
+                },
+                finish_reason: "stop".to_string(),
+            }],
+        })
     }
 
     pub async fn ensure_model_ready_in_vram(&self, requested_model: &str) -> Result<String> {
@@ -238,6 +369,9 @@ impl InferenceEngine {
     }
 
     pub async fn chat_completion(&self, req: ChatCompletionRequest) -> Result<ChatCompletionResponse> {
+        if let Some(ssm) = &self.ssm_backend {
+            return self.chat_completion_native_ssm(ssm, &req).await;
+        }
         validate_model_name(&req.model)?;
         let req_id = format!(
             "req_{}",
@@ -323,6 +457,20 @@ impl InferenceEngine {
         let total_blocks = self.paged_kv.total_blocks();
         let allocated_blocks = total_blocks.saturating_sub(free_blocks);
         let active_model = self.active_model_name.lock().await.clone();
+
+        if let Some(ssm) = &self.ssm_backend {
+            return serde_json::json!({
+                "engine": "bgustinfer (Native bgustssm Rust+C11 SIMD Engine)",
+                "simd_backend": bgustssm::simd_backend_name(),
+                "active_vram_model": ssm.model_name,
+                "ssm": {
+                    "arch": ssm.arch,
+                    "quant": ssm.quant,
+                    "o1_state_arena_bytes": ssm.arena_bytes
+                },
+                "status": "healthy"
+            });
+        }
 
         #[cfg(feature = "native-ffi")]
         let engine_label = "bgustinfer (Native Rust + ToolCall Normalizer + CUDA FFI)";
