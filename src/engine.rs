@@ -170,7 +170,7 @@ impl InferenceEngine {
             .unwrap_or_else(bgust_common::config::llama_server_url);
 
         let minio_url = bgust_common::config::minio_endpoint();
-        let models_bucket = bgust_common::config::env_or("MINIO_MODELS_BUCKET", "llm-models");
+        let models_bucket = bgust_common::config::env_or("MINIO_MODELS_BUCKET", "bgust-models");
         let models_dir_str = bgust_common::config::models_dir()
             .to_string_lossy()
             .to_string();
