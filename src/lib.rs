@@ -1,6 +1,7 @@
 pub mod engine;
 #[cfg(feature = "native-ffi")]
 pub mod ffi;
+pub mod metrics;
 pub mod minio;
 pub mod paged_attention;
 pub mod radix_cache;
@@ -12,6 +13,7 @@ pub use engine::{
 };
 #[cfg(feature = "native-ffi")]
 pub use ffi::NativeLlamaBackend;
+pub use metrics::Metrics;
 pub use minio::{MinioModelInfo, MinioModelRegistry};
 pub use paged_attention::{KvBlockGuard, PagedKvCache};
 pub use radix_cache::RadixAttentionTree;

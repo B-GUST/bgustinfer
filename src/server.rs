@@ -16,11 +16,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::{info, warn};
 
-use crate::engine::{ChatCompletionRequest, ChatMessage, InferenceEngine};
+use crate::engine::{ChatCompletionRequest, ChatCompletionResponse, ChatMessage, InferenceEngine};
+use crate::metrics::Metrics;
 
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<InferenceEngine>,
+    /// Telemetría Prometheus (D019): contadores atómicos del motor,
+    /// compartida entre handlers vía `Arc`.
+    pub metrics: Arc<Metrics>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +76,10 @@ pub fn parse_ollama_chat_messages(payload: &Value) -> Vec<ChatMessage> {
 }
 
 pub fn create_router(engine: Arc<InferenceEngine>) -> Router {
-    let state = AppState { engine };
+    let state = AppState {
+        engine,
+        metrics: Arc::new(Metrics::new()),
+    };
 
     let protected = Router::new()
         .route("/v1/models", get(models_handler))
@@ -86,6 +93,7 @@ pub fn create_router(engine: Arc<InferenceEngine>) -> Router {
 
     Router::new()
         .route("/health", get(health_handler))
+        .route("/metrics", get(metrics_handler))
         .merge(protected)
         .layer(cors_layer())
         .with_state(state)
@@ -93,6 +101,27 @@ pub fn create_router(engine: Arc<InferenceEngine>) -> Router {
 
 async fn health_handler() -> &'static str {
     "OK - bgustinfer native engine active"
+}
+
+/// `GET /metrics` (público, sin JWT): exposición Prometheus v0.0.4 con los
+/// contadores atómicos del motor. El label `backend` distingue el modo
+/// llama.cpp HTTP (`llama-http`) del backend SSM nativo (`bgustssm`).
+async fn metrics_handler(State(state): State<AppState>) -> Response {
+    let backend_label = if state.engine.ssm_backend.is_some() {
+        "bgustssm"
+    } else {
+        "llama-http"
+    };
+    let body = state.metrics.render_prometheus(backend_label);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn stats_handler(State(state): State<AppState>) -> Json<Value> {
@@ -151,21 +180,52 @@ fn sse_stream_response(handle: crate::engine::ChatStreamHandle) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Estimación de tokens generados para `tokens_generated_total`: palabras
+/// separadas por espacios en el contenido de las choices (los backends
+/// upstream no siempre devuelven `usage`). Solo la ruta no-streaming
+/// materializa el contenido completo, por lo que es la única que se
+/// contabiliza.
+fn estimate_completion_tokens(resp: &ChatCompletionResponse) -> u64 {
+    resp.choices
+        .iter()
+        .filter_map(|choice| choice.message.content.as_deref())
+        .map(|content| content.split_whitespace().count() as u64)
+        .sum()
+}
+
+fn elapsed_ms_since(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 async fn chat_completions_handler(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Response, (StatusCode, String)> {
-    if req.stream.unwrap_or(false) {
+    let metrics = state.metrics.clone();
+    metrics.record_request_start();
+    let started = std::time::Instant::now();
+
+    let result = if req.stream.unwrap_or(false) {
         match state.engine.chat_completion_stream(req).await {
             Ok(handle) => Ok(sse_stream_response(handle)),
             Err(e) => Err((StatusCode::BAD_GATEWAY, format!("Inference stream error: {e}"))),
         }
     } else {
         match state.engine.chat_completion(req).await {
-            Ok(resp) => Ok(Json(resp).into_response()),
+            Ok(resp) => {
+                metrics.add_tokens(estimate_completion_tokens(&resp));
+                Ok(Json(resp).into_response())
+            }
             Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Inference error: {e}"))),
         }
+    };
+
+    metrics.observe_inference_duration_ms(elapsed_ms_since(started));
+    if result.is_err() {
+        metrics.record_request_error();
     }
+    metrics.record_request_end();
+    result
 }
 
 async fn ollama_tags_handler(State(state): State<AppState>) -> Json<Value> {
@@ -381,6 +441,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.status().as_u16(), 200);
+
+        // D019: /metrics es público y expone el formato Prometheus v0.0.4.
+        let metrics = client
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(metrics.status().as_u16(), 200);
+        assert_eq!(
+            metrics
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default(),
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let metrics_body = metrics.text().await.unwrap();
+        assert!(metrics_body.contains("# TYPE requests_total counter"));
+        assert!(metrics_body.contains("requests_total{backend=\"llama-http\"} 0"));
 
         let unauth = client
             .get(format!("http://{addr}/v1/infer/stats"))

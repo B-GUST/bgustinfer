@@ -37,6 +37,7 @@
 | `/api/chat` | `POST` | Ollama | Chat completion en formato Ollama |
 | `/v1/infer/stats` | `GET` | Native | Estadísticas de VRAM, Radix Tree y Paged KV |
 | `/health` | `GET` | Native | Estado de salud del motor |
+| `/metrics` | `GET` | Prometheus | Telemetría Prometheus v0.0.4 (requests, tokens, duración) |
 
 ---
 
@@ -44,5 +45,24 @@
 
 ```bash
 # Iniciar el motor en el puerto 8000 cargando un modelo GGUF
-cargo run -p bgustinfer -- --model /home/august/code/models/qwen2.5-coder-3b-instruct-q4_k_m.gguf --port 8000
+# Ruta portable: define BGUST_MODELS_DIR (p. ej. ~/.local/share/bgust/models)
+# o usa una ruta relativa como ./models/<modelo>.gguf
+cargo run -p bgustinfer -- --model $BGUST_MODELS_DIR/qwen2.5-coder-3b-instruct-q4_k_m.gguf --port 8000
+
+# Telemetría del motor (Prometheus v0.0.4, endpoint público)
+curl http://127.0.0.1:8000/metrics
 ```
+
+---
+
+## 📜 Licencia (D019 — Doble Licencia)
+
+`bgustinfer` se distribuye bajo **doble licencia**, a elección del usuario:
+
+1. **GNU AGPL-3.0-only** — texto completo en [`LICENSE`](LICENSE).
+2. **B-GUST Commercial License** — términos comerciales en
+   [`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md)
+   (contacto: `services@bgustops.com` · <https://bgustops.com>).
+
+La atribución de componentes de terceros (`bgustssm`, `Axum`, `Tokio`,
+`llama.cpp`, `MinIO`) está en [`NOTICE`](NOTICE).

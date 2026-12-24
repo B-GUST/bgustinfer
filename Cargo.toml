@@ -3,6 +3,7 @@ name = "bgustinfer"
 version = "0.1.0"
 edition = "2021"
 description = "Stand-Alone & Embedded High-Performance Native LLM Inference & Fine-Tuning Engine in Rust"
+license = "AGPL-3.0-only OR LicenseRef-BGUST-Commercial"
 
 [dependencies]
 bgust-common = { path = "../bgust-common" }
