@@ -37,6 +37,10 @@ pub struct ModelSwapRequest {
 pub struct StateCommitRequest {
     pub branch: String,
     pub note: Option<String>,
+    /// Optional state compression precision: `"f32"` (default), `"bf16"`, or `"fp16"` (50% RAM).
+    pub precision: Option<String>,
+    /// Optional deterministic seed enabling unbiased stochastic rounding for BF16/FP16.
+    pub stochastic_seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,9 +169,23 @@ async fn state_commit_handler(
     State(state): State<AppState>,
     Json(req): Json<StateCommitRequest>,
 ) -> Result<Json<crate::engine::StateBranchInfo>, (StatusCode, String)> {
+    let precision = match req.precision.as_deref() {
+        None => bgustssm::StatePrecision::F32,
+        Some(raw) => bgustssm::StatePrecision::parse_str(raw).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Unsupported state precision '{raw}' (expected f32, bf16, or fp16)"),
+            )
+        })?,
+    };
     state
         .engine
-        .commit_state_branch(&req.branch, req.note.as_deref())
+        .commit_state_branch_with_precision(
+            &req.branch,
+            req.note.as_deref(),
+            precision,
+            req.stochastic_seed,
+        )
         .await
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("State commit failed: {e}")))

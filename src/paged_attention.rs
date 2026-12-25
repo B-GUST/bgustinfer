@@ -57,7 +57,7 @@ impl PagedKvCache {
     /// guard. The blocks are returned to the free pool exactly once: when the
     /// guard is dropped — including on early `?` error paths.
     pub fn allocate_for_request(&self, request_id: &str, num_tokens: usize) -> Option<KvBlockGuard> {
-        let blocks_needed = (num_tokens + self.block_size_tokens - 1) / self.block_size_tokens;
+        let blocks_needed = num_tokens.div_ceil(self.block_size_tokens);
         let mut state = self.lock_state();
 
         if state.free_blocks.len() < blocks_needed {

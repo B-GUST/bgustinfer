@@ -152,7 +152,7 @@ pub struct StateBranchEntry {
     pub branch: String,
     pub model_name: String,
     pub note: String,
-    pub snapshot: bgustssm::SsmStateSnapshot,
+    pub snapshot: bgustssm::CompressedSsmStateSnapshot,
 }
 
 /// Summary of a stored O(1) neural state branch returned by `GET /v1/state/branches`.
@@ -163,6 +163,8 @@ pub struct StateBranchInfo {
     pub note: String,
     pub steps_processed: u64,
     pub arena_bytes: usize,
+    pub precision: bgustssm::StatePrecision,
+    pub compression_ratio: f32,
 }
 
 /// Result returned by `POST /v1/models/swap` after a verified zero-downtime hot-swap.
@@ -332,6 +334,20 @@ impl InferenceEngine {
         branch: &str,
         note: Option<&str>,
     ) -> Result<StateBranchInfo> {
+        self.commit_state_branch_with_precision(branch, note, bgustssm::StatePrecision::F32, None)
+            .await
+    }
+
+    /// Save the active SSM O(1) recurrent state under a named branch with selectable
+    /// precision (`F32`, `Bf16`, or `Fp16`, the latter two cutting snapshot RAM by 50%)
+    /// and optional unbiased stochastic rounding (`stochastic_seed`).
+    pub async fn commit_state_branch_with_precision(
+        &self,
+        branch: &str,
+        note: Option<&str>,
+        precision: bgustssm::StatePrecision,
+        stochastic_seed: Option<u64>,
+    ) -> Result<StateBranchInfo> {
         let trimmed = branch.trim();
         if trimmed.is_empty() || trimmed.len() > 128 {
             return Err(anyhow!("invalid branch name '{branch}' (must be 1..=128 chars)"));
@@ -341,7 +357,7 @@ impl InferenceEngine {
             .ok_or_else(|| anyhow!("state branching requires an active native .bssm backend"))?;
         let snapshot = {
             let model = ssm.model.lock().await;
-            model.snapshot_state()
+            model.snapshot_state_compressed(precision, stochastic_seed)
         };
         let info_out = StateBranchInfo {
             branch: trimmed.to_string(),
@@ -349,6 +365,8 @@ impl InferenceEngine {
             note: note.unwrap_or("").to_string(),
             steps_processed: snapshot.steps_processed,
             arena_bytes: snapshot.memory_bytes(),
+            precision: snapshot.precision,
+            compression_ratio: snapshot.compression_ratio(),
         };
         self.state_branches.write().await.insert(
             trimmed.to_string(),
@@ -376,7 +394,7 @@ impl InferenceEngine {
             .ok_or_else(|| anyhow!("state checkout requires an active native .bssm backend"))?;
         {
             let mut model = ssm.model.lock().await;
-            model.restore_state(&entry.snapshot)?;
+            model.restore_state_compressed(&entry.snapshot)?;
         }
         Ok(StateBranchInfo {
             branch: entry.branch,
@@ -384,6 +402,8 @@ impl InferenceEngine {
             note: entry.note,
             steps_processed: entry.snapshot.steps_processed,
             arena_bytes: entry.snapshot.memory_bytes(),
+            precision: entry.snapshot.precision,
+            compression_ratio: entry.snapshot.compression_ratio(),
         })
     }
 
@@ -398,6 +418,8 @@ impl InferenceEngine {
                 note: e.note.clone(),
                 steps_processed: e.snapshot.steps_processed,
                 arena_bytes: e.snapshot.memory_bytes(),
+                precision: e.snapshot.precision,
+                compression_ratio: e.snapshot.compression_ratio(),
             })
             .collect();
         out.sort_by(|a, b| a.branch.cmp(&b.branch));
@@ -858,7 +880,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(committed.steps_processed, 2);
+        assert_eq!(committed.precision, bgustssm::StatePrecision::F32);
         assert_eq!(engine.list_state_branches().await.len(), 1);
+
+        // Compressed BF16 branch with stochastic rounding halves snapshot RAM (2.0x)
+        let committed_bf16 = engine
+            .commit_state_branch_with_precision(
+                "base-bf16",
+                Some("compact bf16"),
+                bgustssm::StatePrecision::Bf16,
+                Some(42),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed_bf16.precision, bgustssm::StatePrecision::Bf16);
+        assert_eq!(committed_bf16.arena_bytes * 2, committed.arena_bytes);
+        assert!((committed_bf16.compression_ratio - 2.0).abs() < 1e-6);
+        assert_eq!(engine.list_state_branches().await.len(), 2);
 
         // Branch A: step token 5 and record exact logits
         let logits_a = {
@@ -879,13 +917,13 @@ mod tests {
 
         // Invalid hot-swap must fail without clobbering active model or branches
         assert!(engine.hot_swap_bssm("/nonexistent/bad.bssm", None).await.is_err());
-        assert_eq!(engine.list_state_branches().await.len(), 1);
+        assert_eq!(engine.list_state_branches().await.len(), 2);
 
         // Valid hot-swap atomically replaces active model and clears stale state branches
         let swap = engine.hot_swap_bssm(m2.to_str().unwrap(), None).await.unwrap();
         assert_eq!(swap.previous_model, "model_v1.bssm");
         assert_eq!(swap.active_model, "model_v2.bssm");
-        assert_eq!(swap.cleared_state_branches, 1);
+        assert_eq!(swap.cleared_state_branches, 2);
         assert!(engine.list_state_branches().await.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

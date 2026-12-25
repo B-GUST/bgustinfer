@@ -152,8 +152,7 @@ fn sanitize_label_value(label: &str) -> String {
     label
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('\n', " ")
-        .replace('\r', " ")
+        .replace(['\n', '\r'], " ")
 }
 
 #[cfg(test)]
