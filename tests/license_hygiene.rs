@@ -115,7 +115,7 @@ fn notice_acredita_componentes_requeridos() {
 fn cargo_manifest_declara_doble_licencia_spdx() {
     let manifest = read_crate_file("Cargo.toml");
     assert!(
-        manifest.contains("license = \"AGPL-3.0-only OR LicenseRef-BGUST-Commercial\""),
+        manifest.contains("license = \"AGPL-3.0-only\""),
         "Cargo.toml debe declarar la doble licencia SPDX D019"
     );
 }

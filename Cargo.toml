@@ -2,12 +2,20 @@
 name = "bgustinfer"
 version = "0.1.0"
 edition = "2021"
-description = "Stand-Alone & Embedded High-Performance Native LLM Inference & Fine-Tuning Engine in Rust"
-license = "AGPL-3.0-only OR LicenseRef-BGUST-Commercial"
+
+description = "OpenAI/Ollama-compatible Rust inference server for bgustssm (.bssm) with zero-downtime hot-swap, neural state snapshots, and dynamic context profiling"
+license = "AGPL-3.0-only"
+repository = "https://github.com/B-GUST/bgustinfer"
+homepage = "https://bgustops.com/portfolio/bgustinfer"
+documentation = "https://bgustops.com/docs"
+readme = "README.md"
+keywords = ["llm", "inference", "openai", "mamba", "axum"]
+categories = ["web-programming::http-server", "science"]
+exclude = [".GCC/", ".aiyoucli/", ".env*", "target/", "models/", "*.bssm", "*.gguf", "*.safetensors"]
 
 [dependencies]
-bgust-common = { path = "../bgust-common" }
-bgustssm = { path = "../bgustssm" }
+bgust-common = { version = "0.2.0", path = "../bgust-common" }
+bgustssm = { version = "0.1.0", path = "../bgustssm" }
 tokenizers = "0.19"
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1.36", features = ["full"] }
