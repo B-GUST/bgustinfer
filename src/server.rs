@@ -28,6 +28,23 @@ pub struct AppState {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ModelSwapRequest {
+    pub bssm_path: String,
+    pub tokenizer_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StateCommitRequest {
+    pub branch: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StateCheckoutRequest {
+    pub branch: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct OllamaGenerateRequest {
     pub model: String,
     pub prompt: String,
@@ -83,6 +100,10 @@ pub fn create_router(engine: Arc<InferenceEngine>) -> Router {
 
     let protected = Router::new()
         .route("/v1/models", get(models_handler))
+        .route("/v1/models/swap", post(models_swap_handler))
+        .route("/v1/state/commit", post(state_commit_handler))
+        .route("/v1/state/checkout", post(state_checkout_handler))
+        .route("/v1/state/branches", get(state_branches_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/ws/models", get(ws_models_handler))
         .route("/api/tags", get(ollama_tags_handler))
@@ -107,7 +128,7 @@ async fn health_handler() -> &'static str {
 /// contadores atómicos del motor. El label `backend` distingue el modo
 /// llama.cpp HTTP (`llama-http`) del backend SSM nativo (`bgustssm`).
 async fn metrics_handler(State(state): State<AppState>) -> Response {
-    let backend_label = if state.engine.ssm_backend.is_some() {
+    let backend_label = if state.engine.has_ssm_backend().await {
         "bgustssm"
     } else {
         "llama-http"
@@ -126,6 +147,48 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
 
 async fn stats_handler(State(state): State<AppState>) -> Json<Value> {
     Json(state.engine.get_stats().await)
+}
+
+async fn models_swap_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ModelSwapRequest>,
+) -> Result<Json<crate::engine::HotSwapReport>, (StatusCode, String)> {
+    state
+        .engine
+        .hot_swap_bssm(&req.bssm_path, req.tokenizer_path.as_deref())
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Model hot-swap failed: {e}")))
+}
+
+async fn state_commit_handler(
+    State(state): State<AppState>,
+    Json(req): Json<StateCommitRequest>,
+) -> Result<Json<crate::engine::StateBranchInfo>, (StatusCode, String)> {
+    state
+        .engine
+        .commit_state_branch(&req.branch, req.note.as_deref())
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("State commit failed: {e}")))
+}
+
+async fn state_checkout_handler(
+    State(state): State<AppState>,
+    Json(req): Json<StateCheckoutRequest>,
+) -> Result<Json<crate::engine::StateBranchInfo>, (StatusCode, String)> {
+    state
+        .engine
+        .checkout_state_branch(&req.branch)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("State checkout failed: {e}")))
+}
+
+async fn state_branches_handler(
+    State(state): State<AppState>,
+) -> Json<Vec<crate::engine::StateBranchInfo>> {
+    Json(state.engine.list_state_branches().await)
 }
 
 async fn models_handler(State(state): State<AppState>) -> Json<Value> {

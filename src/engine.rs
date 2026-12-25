@@ -6,9 +6,10 @@ use crate::radix_cache::RadixAttentionTree;
 use anyhow::{anyhow, Result};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tracing::info;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,11 +146,42 @@ pub struct SsmNativeBackend {
     pub quant: bgustssm::DType,
 }
 
+/// Named O(1) neural state branch stored in `InferenceEngine` ("Git for Neural States").
+#[derive(Debug, Clone)]
+pub struct StateBranchEntry {
+    pub branch: String,
+    pub model_name: String,
+    pub note: String,
+    pub snapshot: bgustssm::SsmStateSnapshot,
+}
+
+/// Summary of a stored O(1) neural state branch returned by `GET /v1/state/branches`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateBranchInfo {
+    pub branch: String,
+    pub model_name: String,
+    pub note: String,
+    pub steps_processed: u64,
+    pub arena_bytes: usize,
+}
+
+/// Result returned by `POST /v1/models/swap` after a verified zero-downtime hot-swap.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotSwapReport {
+    pub previous_model: String,
+    pub active_model: String,
+    pub arch: bgustssm::ModelArch,
+    pub quant: bgustssm::DType,
+    pub arena_bytes: usize,
+    pub cleared_state_branches: usize,
+}
+
 #[derive(Clone)]
 pub struct InferenceEngine {
     #[cfg(feature = "native-ffi")]
     pub backend: Arc<NativeLlamaBackend>,
-    pub ssm_backend: Option<SsmNativeBackend>,
+    pub ssm_backend: Arc<RwLock<Option<SsmNativeBackend>>>,
+    pub state_branches: Arc<RwLock<HashMap<String, StateBranchEntry>>>,
     pub paged_kv: PagedKvCache,
     pub radix_tree: RadixAttentionTree,
     pub active_model_name: Arc<Mutex<String>>,
@@ -189,7 +221,8 @@ impl InferenceEngine {
         Self {
             #[cfg(feature = "native-ffi")]
             backend,
-            ssm_backend: None,
+            ssm_backend: Arc::new(RwLock::new(None)),
+            state_branches: Arc::new(RwLock::new(HashMap::new())),
             paged_kv,
             radix_tree,
             active_model_name: Arc::new(Mutex::new(initial_name)),
@@ -199,9 +232,7 @@ impl InferenceEngine {
         }
     }
 
-    /// Construct an `InferenceEngine` backed directly by the native Rust+C11
-    /// `bgustssm` engine in-process (zero external `llama-server` required).
-    pub fn with_bssm(bssm_path: &str, tokenizer_path: Option<&str>) -> Result<Self> {
+    fn load_ssm_backend(bssm_path: &str, tokenizer_path: Option<&str>) -> Result<SsmNativeBackend> {
         let bssm_file = bgustssm::BssmFile::open(bssm_path, true)?;
         let model = bgustssm::MambaModel::from_bssm(bssm_file)?;
         let arena_bytes = model.arena().memory_bytes();
@@ -220,16 +251,157 @@ impl InferenceEngine {
             .unwrap_or("bgustssm.bssm")
             .to_string();
 
-        let mut engine = Self::new(Some(&model_name), None);
-        engine.ssm_backend = Some(SsmNativeBackend {
+        Ok(SsmNativeBackend {
             model: Arc::new(Mutex::new(model)),
             tokenizer,
             model_name,
             arena_bytes,
             arch,
             quant,
-        });
+        })
+    }
+
+    /// Construct an `InferenceEngine` backed directly by the native Rust+C11
+    /// `bgustssm` engine in-process (zero external `llama-server` required).
+    pub fn with_bssm(bssm_path: &str, tokenizer_path: Option<&str>) -> Result<Self> {
+        let ssm = Self::load_ssm_backend(bssm_path, tokenizer_path)?;
+        let model_name = ssm.model_name.clone();
+        let engine = Self::new(Some(&model_name), None);
+        *engine
+            .ssm_backend
+            .try_write()
+            .map_err(|_| anyhow!("failed to initialize ssm_backend lock"))? = Some(ssm);
         Ok(engine)
+    }
+
+    /// Returns `true` when the native in-process `bgustssm` backend is currently mounted.
+    pub async fn has_ssm_backend(&self) -> bool {
+        self.ssm_backend.read().await.is_some()
+    }
+
+    /// Zero-downtime atomic hot-swap of the active `.bssm` model (`POST /v1/models/swap`).
+    ///
+    /// The candidate `.bssm` container (with CRC32 verification) and optional tokenizer
+    /// are loaded and validated BEFORE acquiring the write lock, guaranteeing automatic
+    /// rollback (active model stays untouched) if validation fails.
+    pub async fn hot_swap_bssm(
+        &self,
+        bssm_path: &str,
+        tokenizer_path: Option<&str>,
+    ) -> Result<HotSwapReport> {
+        let new_ssm = Self::load_ssm_backend(bssm_path, tokenizer_path)?;
+        let report_arch = new_ssm.arch;
+        let report_quant = new_ssm.quant;
+        let report_arena = new_ssm.arena_bytes;
+        let new_name = new_ssm.model_name.clone();
+
+        let previous_model = {
+            let mut active_name = self.active_model_name.lock().await;
+            let prev = active_name.clone();
+            let mut ssm_guard = self.ssm_backend.write().await;
+            *ssm_guard = Some(new_ssm);
+            *active_name = new_name.clone();
+            prev
+        };
+
+        let cleared_state_branches = {
+            let mut branches = self.state_branches.write().await;
+            let n = branches.len();
+            branches.clear();
+            n
+        };
+
+        info!(
+            "🔄 [bgustinfer] Hot-swapped native SSM model '{}' -> '{}' ({:?}, {:?}, arena={} B)",
+            previous_model, new_name, report_arch, report_quant, report_arena
+        );
+
+        Ok(HotSwapReport {
+            previous_model,
+            active_model: new_name,
+            arch: report_arch,
+            quant: report_quant,
+            arena_bytes: report_arena,
+            cleared_state_branches,
+        })
+    }
+
+    /// Save the active SSM O(1) recurrent state under a named branch (`POST /v1/state/commit`).
+    pub async fn commit_state_branch(
+        &self,
+        branch: &str,
+        note: Option<&str>,
+    ) -> Result<StateBranchInfo> {
+        let trimmed = branch.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(anyhow!("invalid branch name '{branch}' (must be 1..=128 chars)"));
+        }
+        let ssm_opt = self.ssm_backend.read().await.clone();
+        let ssm = ssm_opt
+            .ok_or_else(|| anyhow!("state branching requires an active native .bssm backend"))?;
+        let snapshot = {
+            let model = ssm.model.lock().await;
+            model.snapshot_state()
+        };
+        let info_out = StateBranchInfo {
+            branch: trimmed.to_string(),
+            model_name: ssm.model_name.clone(),
+            note: note.unwrap_or("").to_string(),
+            steps_processed: snapshot.steps_processed,
+            arena_bytes: snapshot.memory_bytes(),
+        };
+        self.state_branches.write().await.insert(
+            trimmed.to_string(),
+            StateBranchEntry {
+                branch: trimmed.to_string(),
+                model_name: ssm.model_name,
+                note: info_out.note.clone(),
+                snapshot,
+            },
+        );
+        Ok(info_out)
+    }
+
+    /// Restore a named O(1) neural state branch into the active SSM model (`POST /v1/state/checkout`).
+    pub async fn checkout_state_branch(&self, branch: &str) -> Result<StateBranchInfo> {
+        let entry = self
+            .state_branches
+            .read()
+            .await
+            .get(branch.trim())
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown state branch '{}'", branch))?;
+        let ssm_opt = self.ssm_backend.read().await.clone();
+        let ssm = ssm_opt
+            .ok_or_else(|| anyhow!("state checkout requires an active native .bssm backend"))?;
+        {
+            let mut model = ssm.model.lock().await;
+            model.restore_state(&entry.snapshot)?;
+        }
+        Ok(StateBranchInfo {
+            branch: entry.branch,
+            model_name: entry.model_name,
+            note: entry.note,
+            steps_processed: entry.snapshot.steps_processed,
+            arena_bytes: entry.snapshot.memory_bytes(),
+        })
+    }
+
+    /// List all stored O(1) neural state branches (`GET /v1/state/branches`).
+    pub async fn list_state_branches(&self) -> Vec<StateBranchInfo> {
+        let branches = self.state_branches.read().await;
+        let mut out: Vec<StateBranchInfo> = branches
+            .values()
+            .map(|e| StateBranchInfo {
+                branch: e.branch.clone(),
+                model_name: e.model_name.clone(),
+                note: e.note.clone(),
+                steps_processed: e.snapshot.steps_processed,
+                arena_bytes: e.snapshot.memory_bytes(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.branch.cmp(&b.branch));
+        out
     }
 
     async fn chat_completion_native_ssm(
@@ -369,8 +541,8 @@ impl InferenceEngine {
     }
 
     pub async fn chat_completion(&self, req: ChatCompletionRequest) -> Result<ChatCompletionResponse> {
-        if let Some(ssm) = &self.ssm_backend {
-            return self.chat_completion_native_ssm(ssm, &req).await;
+        if let Some(ssm) = self.ssm_backend.read().await.clone() {
+            return self.chat_completion_native_ssm(&ssm, &req).await;
         }
         validate_model_name(&req.model)?;
         let req_id = format!(
@@ -458,7 +630,8 @@ impl InferenceEngine {
         let allocated_blocks = total_blocks.saturating_sub(free_blocks);
         let active_model = self.active_model_name.lock().await.clone();
 
-        if let Some(ssm) = &self.ssm_backend {
+        if let Some(ssm) = self.ssm_backend.read().await.clone() {
+            let branch_count = self.state_branches.read().await.len();
             return serde_json::json!({
                 "engine": "bgustinfer (Native bgustssm Rust+C11 SIMD Engine)",
                 "simd_backend": bgustssm::simd_backend_name(),
@@ -466,7 +639,8 @@ impl InferenceEngine {
                 "ssm": {
                     "arch": ssm.arch,
                     "quant": ssm.quant,
-                    "o1_state_arena_bytes": ssm.arena_bytes
+                    "o1_state_arena_bytes": ssm.arena_bytes,
+                    "state_branches": branch_count
                 },
                 "status": "healthy"
             });
@@ -609,5 +783,111 @@ mod tests {
         assert!(validate_backend_url("http://127.0.0.1:8085", 8000).is_ok());
         assert!(validate_backend_url("http://localhost:8085", 8000).is_ok());
         assert!(validate_backend_url("https://llm.internal:8000", 8000).is_ok());
+    }
+
+    fn write_tiny_bssm(path: &std::path::Path, seed: f32) {
+        use bgustssm::{
+            write_bssm_file, DType, ModelArch, ModelConfig, TensorInput, FLAG_TIED_EMBEDDINGS,
+        };
+        let d_model = 8usize;
+        let d_inner = 16usize;
+        let d_state = 4usize;
+        let d_conv = 4usize;
+        let dt_rank = 4usize;
+        let vocab = 16usize;
+        let mk = |n: usize, s: f32| -> Vec<u8> {
+            (0..n)
+                .map(|i| (((i as f32) * 0.17 + s).sin()) * 0.2)
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
+        let ones = |n: usize| -> Vec<u8> {
+            vec![1.0f32; n].into_iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let cfg = ModelConfig {
+            arch: ModelArch::Mamba2,
+            quant: DType::F32,
+            n_layers: 1,
+            d_model: d_model as u32,
+            d_state: d_state as u32,
+            d_conv: d_conv as u32,
+            expand: 2,
+            n_heads: 1,
+            vocab_size: vocab as u32,
+            flags: FLAG_TIED_EMBEDDINGS,
+        };
+        let owned: Vec<(String, Vec<u64>, Vec<u8>)> = vec![
+            ("backbone.embeddings.weight".into(), vec![vocab as u64, d_model as u64], mk(vocab * d_model, seed + 0.1)),
+            ("backbone.norm_f.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.0.norm.weight".into(), vec![d_model as u64], ones(d_model)),
+            ("backbone.layers.0.mixer.in_proj.weight".into(), vec![(2 * d_inner) as u64, d_model as u64], mk(2 * d_inner * d_model, seed + 0.2)),
+            ("backbone.layers.0.mixer.conv1d.weight".into(), vec![d_inner as u64, d_conv as u64], mk(d_inner * d_conv, seed + 0.3)),
+            ("backbone.layers.0.mixer.x_proj.weight".into(), vec![(dt_rank + 2 * d_state) as u64, d_inner as u64], mk((dt_rank + 2 * d_state) * d_inner, seed + 0.4)),
+            ("backbone.layers.0.mixer.dt_proj.weight".into(), vec![d_inner as u64, dt_rank as u64], mk(d_inner * dt_rank, seed + 0.5)),
+            ("backbone.layers.0.mixer.A_log".into(), vec![d_inner as u64, d_state as u64], mk(d_inner * d_state, seed + 0.6)),
+            ("backbone.layers.0.mixer.out_proj.weight".into(), vec![d_model as u64, d_inner as u64], mk(d_model * d_inner, seed + 0.7)),
+        ];
+        let inputs: Vec<TensorInput<'_>> = owned
+            .iter()
+            .map(|(n, sh, d)| TensorInput { name: n, dtype: DType::F32, shape: sh, data: d })
+            .collect();
+        write_bssm_file(path, &cfg, &inputs).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_hot_swap_and_neural_state_git_branching() {
+        let dir = std::env::temp_dir().join(format!("bgustinfer-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m1 = dir.join("model_v1.bssm");
+        let m2 = dir.join("model_v2.bssm");
+        write_tiny_bssm(&m1, 1.0);
+        write_tiny_bssm(&m2, 2.0);
+
+        let engine = InferenceEngine::with_bssm(m1.to_str().unwrap(), None).unwrap();
+        assert!(engine.has_ssm_backend().await);
+
+        // Advance 2 tokens and commit neural state branch "base"
+        {
+            let ssm = engine.ssm_backend.read().await.clone().unwrap();
+            let mut model = ssm.model.lock().await;
+            let _ = model.forward_token(1).unwrap();
+            let _ = model.forward_token(2).unwrap();
+        }
+        let committed = engine
+            .commit_state_branch("base", Some("after prefix"))
+            .await
+            .unwrap();
+        assert_eq!(committed.steps_processed, 2);
+        assert_eq!(engine.list_state_branches().await.len(), 1);
+
+        // Branch A: step token 5 and record exact logits
+        let logits_a = {
+            let ssm = engine.ssm_backend.read().await.clone().unwrap();
+            let mut model = ssm.model.lock().await;
+            model.forward_token(5).unwrap().to_vec()
+        };
+
+        // Checkout "base" and step token 5 again -> bit-identical logits!
+        let restored = engine.checkout_state_branch("base").await.unwrap();
+        assert_eq!(restored.steps_processed, 2);
+        let logits_b = {
+            let ssm = engine.ssm_backend.read().await.clone().unwrap();
+            let mut model = ssm.model.lock().await;
+            model.forward_token(5).unwrap().to_vec()
+        };
+        assert_eq!(logits_a, logits_b, "checkout must reproduce bit-identical logits");
+
+        // Invalid hot-swap must fail without clobbering active model or branches
+        assert!(engine.hot_swap_bssm("/nonexistent/bad.bssm", None).await.is_err());
+        assert_eq!(engine.list_state_branches().await.len(), 1);
+
+        // Valid hot-swap atomically replaces active model and clears stale state branches
+        let swap = engine.hot_swap_bssm(m2.to_str().unwrap(), None).await.unwrap();
+        assert_eq!(swap.previous_model, "model_v1.bssm");
+        assert_eq!(swap.active_model, "model_v2.bssm");
+        assert_eq!(swap.cleared_state_branches, 1);
+        assert!(engine.list_state_branches().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
