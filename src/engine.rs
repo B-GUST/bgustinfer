@@ -146,13 +146,32 @@ pub struct SsmNativeBackend {
     pub quant: bgustssm::DType,
 }
 
+/// Residency tier for a stored O(1) neural state branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateResidencyTier {
+    /// Uncompressed F32 snapshot held hot in RAM.
+    HotRam,
+    /// Compact BF16/FP16 snapshot held in RAM (50% memory footprint).
+    CompressedRam,
+    /// Compressed snapshot selectively suspended to disk (0 bytes held in RAM).
+    SuspendedDisk,
+}
+
 /// Named O(1) neural state branch stored in `InferenceEngine` ("Git for Neural States").
 #[derive(Debug, Clone)]
 pub struct StateBranchEntry {
     pub branch: String,
     pub model_name: String,
     pub note: String,
-    pub snapshot: bgustssm::CompressedSsmStateSnapshot,
+    pub precision: bgustssm::StatePrecision,
+    pub steps_processed: u64,
+    pub arena_bytes: usize,
+    pub uncompressed_bytes: usize,
+    pub last_accessed_unix_ms: u64,
+    pub tier: StateResidencyTier,
+    pub snapshot: Option<bgustssm::CompressedSsmStateSnapshot>,
+    pub suspended_path: Option<std::path::PathBuf>,
 }
 
 /// Summary of a stored O(1) neural state branch returned by `GET /v1/state/branches`.
@@ -163,8 +182,175 @@ pub struct StateBranchInfo {
     pub note: String,
     pub steps_processed: u64,
     pub arena_bytes: usize,
+    pub ram_bytes: usize,
     pub precision: bgustssm::StatePrecision,
     pub compression_ratio: f32,
+    pub tier: StateResidencyTier,
+}
+
+/// Result returned by `POST /v1/state/reap` (and executed periodically by the background reaper).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateReapReport {
+    pub memory_pressure: f32,
+    pub compressed_branches: usize,
+    pub suspended_branches: usize,
+    pub ram_freed_bytes: usize,
+    pub idle_pages_tuned: usize,
+    pub context_profile: bgustssm::ContextProfileSnapshot,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Read current host RAM utilization ratio (`0.0..=1.0`) from `/proc/meminfo` on Linux.
+pub fn sample_host_memory_pressure() -> f32 {
+    let Ok(content) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0.0;
+    };
+    let mut total_kb: u64 = 0;
+    let mut avail_kb: u64 = 0;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    if total_kb == 0 {
+        return 0.0;
+    }
+    let used = total_kb.saturating_sub(avail_kb) as f32;
+    (used / total_kb as f32).clamp(0.0, 1.0)
+}
+
+fn fnv1a_u32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn sanitize_branch_filename(branch: &str) -> String {
+    let mut out: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if out.is_empty() {
+        out.push_str("branch");
+    }
+    let tag = fnv1a_u32(branch.as_bytes());
+    format!("{out}_{tag:08x}.bssmstate")
+}
+
+fn write_suspended_snapshot(
+    dir: &std::path::Path,
+    branch: &str,
+    snap: &bgustssm::CompressedSsmStateSnapshot,
+) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(sanitize_branch_filename(branch));
+    let mut buf = Vec::with_capacity(4 + 1 + 8 + 8 * 3 + 8 + snap.payload.len() + 4);
+    buf.extend_from_slice(b"BSSP");
+    let prec_tag: u8 = match snap.precision {
+        bgustssm::StatePrecision::F32 => 0,
+        bgustssm::StatePrecision::Bf16 => 1,
+        bgustssm::StatePrecision::Fp16 => 2,
+    };
+    buf.push(prec_tag);
+    buf.extend_from_slice(&snap.steps_processed.to_le_bytes());
+    buf.extend_from_slice(&(snap.conv_len as u64).to_le_bytes());
+    buf.extend_from_slice(&(snap.ssm_len as u64).to_le_bytes());
+    buf.extend_from_slice(&(snap.kv_len as u64).to_le_bytes());
+    buf.extend_from_slice(&(snap.payload.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&snap.payload);
+    let checksum = fnv1a_u32(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    std::fs::write(&path, &buf)?;
+    Ok(path)
+}
+
+fn read_suspended_snapshot(path: &std::path::Path) -> Result<bgustssm::CompressedSsmStateSnapshot> {
+    let data = std::fs::read(path)?;
+    let min_len = 4 + 1 + 8 * 5 + 4;
+    if data.len() < min_len || &data[0..4] != b"BSSP" {
+        return Err(anyhow!("corrupted suspended state file '{}'", path.display()));
+    }
+    let body = &data[..data.len() - 4];
+    let expected = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+    let actual = fnv1a_u32(body);
+    if expected != actual {
+        return Err(anyhow!(
+            "checksum mismatch resuming suspended state '{}'",
+            path.display()
+        ));
+    }
+    let precision = match body[4] {
+        0 => bgustssm::StatePrecision::F32,
+        1 => bgustssm::StatePrecision::Bf16,
+        2 => bgustssm::StatePrecision::Fp16,
+        other => return Err(anyhow!("unknown suspended precision tag {other}")),
+    };
+    let read_u64 = |off: usize| -> u64 {
+        u64::from_le_bytes(body[off..off + 8].try_into().unwrap())
+    };
+    let steps_processed = read_u64(5);
+    let conv_len = read_u64(13) as usize;
+    let ssm_len = read_u64(21) as usize;
+    let kv_len = read_u64(29) as usize;
+    let payload_len = read_u64(37) as usize;
+    let payload = &body[45..];
+    if payload.len() != payload_len {
+        return Err(anyhow!("truncated suspended state payload"));
+    }
+    Ok(bgustssm::CompressedSsmStateSnapshot {
+        precision,
+        steps_processed,
+        conv_len,
+        ssm_len,
+        kv_len,
+        payload: payload.to_vec(),
+    })
+}
+
+fn branch_info_from_entry(e: &StateBranchEntry) -> StateBranchInfo {
+    let ram_bytes = e.snapshot.as_ref().map(|s| s.memory_bytes()).unwrap_or(0);
+    let compression_ratio = if e.arena_bytes == 0 {
+        1.0
+    } else {
+        e.uncompressed_bytes as f32 / e.arena_bytes as f32
+    };
+    StateBranchInfo {
+        branch: e.branch.clone(),
+        model_name: e.model_name.clone(),
+        note: e.note.clone(),
+        steps_processed: e.steps_processed,
+        arena_bytes: e.arena_bytes,
+        ram_bytes,
+        precision: e.precision,
+        compression_ratio,
+        tier: e.tier,
+    }
 }
 
 /// Result returned by `POST /v1/models/swap` after a verified zero-downtime hot-swap.
@@ -184,6 +370,8 @@ pub struct InferenceEngine {
     pub backend: Arc<NativeLlamaBackend>,
     pub ssm_backend: Arc<RwLock<Option<SsmNativeBackend>>>,
     pub state_branches: Arc<RwLock<HashMap<String, StateBranchEntry>>>,
+    pub context_profiler: Arc<Mutex<bgustssm::DynamicContextProfiler>>,
+    pub suspend_dir: std::path::PathBuf,
     pub paged_kv: PagedKvCache,
     pub radix_tree: RadixAttentionTree,
     pub active_model_name: Arc<Mutex<String>>,
@@ -220,11 +408,17 @@ impl InferenceEngine {
             .unwrap_or("qwen2.5-coder-3b-instruct-q4_k_m.gguf")
             .to_string();
 
+        let suspend_dir = std::env::var("BGUST_STATE_SUSPEND_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("bgustinfer-suspended-states"));
+
         Self {
             #[cfg(feature = "native-ffi")]
             backend,
             ssm_backend: Arc::new(RwLock::new(None)),
             state_branches: Arc::new(RwLock::new(HashMap::new())),
+            context_profiler: Arc::new(Mutex::new(bgustssm::DynamicContextProfiler::with_defaults())),
+            suspend_dir,
             paged_kv,
             radix_tree,
             active_model_name: Arc::new(Mutex::new(initial_name)),
@@ -309,6 +503,11 @@ impl InferenceEngine {
         let cleared_state_branches = {
             let mut branches = self.state_branches.write().await;
             let n = branches.len();
+            for entry in branches.values() {
+                if let Some(path) = &entry.suspended_path {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
             branches.clear();
             n
         };
@@ -359,71 +558,191 @@ impl InferenceEngine {
             let model = ssm.model.lock().await;
             model.snapshot_state_compressed(precision, stochastic_seed)
         };
-        let info_out = StateBranchInfo {
+        let tier = match snapshot.precision {
+            bgustssm::StatePrecision::F32 => StateResidencyTier::HotRam,
+            bgustssm::StatePrecision::Bf16 | bgustssm::StatePrecision::Fp16 => {
+                StateResidencyTier::CompressedRam
+            }
+        };
+        let entry = StateBranchEntry {
             branch: trimmed.to_string(),
-            model_name: ssm.model_name.clone(),
+            model_name: ssm.model_name,
             note: note.unwrap_or("").to_string(),
+            precision: snapshot.precision,
             steps_processed: snapshot.steps_processed,
             arena_bytes: snapshot.memory_bytes(),
-            precision: snapshot.precision,
-            compression_ratio: snapshot.compression_ratio(),
+            uncompressed_bytes: snapshot.uncompressed_bytes(),
+            last_accessed_unix_ms: now_unix_ms(),
+            tier,
+            snapshot: Some(snapshot),
+            suspended_path: None,
         };
-        self.state_branches.write().await.insert(
-            trimmed.to_string(),
-            StateBranchEntry {
-                branch: trimmed.to_string(),
-                model_name: ssm.model_name,
-                note: info_out.note.clone(),
-                snapshot,
-            },
-        );
+        let info_out = branch_info_from_entry(&entry);
+        self.state_branches
+            .write()
+            .await
+            .insert(trimmed.to_string(), entry);
         Ok(info_out)
     }
 
     /// Restore a named O(1) neural state branch into the active SSM model (`POST /v1/state/checkout`).
+    ///
+    /// If the branch was selectively suspended to disk by the background reaper, it is
+    /// transparently re-hydrated, checksum-verified, restored into the O(1) arena, and
+    /// promoted back into RAM.
     pub async fn checkout_state_branch(&self, branch: &str) -> Result<StateBranchInfo> {
-        let entry = self
-            .state_branches
-            .read()
-            .await
-            .get(branch.trim())
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown state branch '{}'", branch))?;
+        let key = branch.trim().to_string();
+        let snapshot_to_restore = {
+            let mut branches = self.state_branches.write().await;
+            let entry = branches
+                .get_mut(&key)
+                .ok_or_else(|| anyhow!("unknown state branch '{}'", branch))?;
+            entry.last_accessed_unix_ms = now_unix_ms();
+            if let Some(snap) = entry.snapshot.clone() {
+                snap
+            } else if let Some(path) = entry.suspended_path.clone() {
+                let resumed = read_suspended_snapshot(&path)?;
+                let _ = std::fs::remove_file(&path);
+                entry.suspended_path = None;
+                entry.tier = match resumed.precision {
+                    bgustssm::StatePrecision::F32 => StateResidencyTier::HotRam,
+                    bgustssm::StatePrecision::Bf16 | bgustssm::StatePrecision::Fp16 => {
+                        StateResidencyTier::CompressedRam
+                    }
+                };
+                entry.snapshot = Some(resumed.clone());
+                info!(
+                    "♻️ [bgustinfer] Auto-resumed suspended state branch '{}' from disk ({} B, {:?})",
+                    entry.branch,
+                    resumed.memory_bytes(),
+                    resumed.precision
+                );
+                resumed
+            } else {
+                return Err(anyhow!("state branch '{}' has neither RAM nor disk payload", branch));
+            }
+        };
+
         let ssm_opt = self.ssm_backend.read().await.clone();
         let ssm = ssm_opt
             .ok_or_else(|| anyhow!("state checkout requires an active native .bssm backend"))?;
         {
             let mut model = ssm.model.lock().await;
-            model.restore_state_compressed(&entry.snapshot)?;
+            model.restore_state_compressed(&snapshot_to_restore)?;
         }
-        Ok(StateBranchInfo {
-            branch: entry.branch,
-            model_name: entry.model_name,
-            note: entry.note,
-            steps_processed: entry.snapshot.steps_processed,
-            arena_bytes: entry.snapshot.memory_bytes(),
-            precision: entry.snapshot.precision,
-            compression_ratio: entry.snapshot.compression_ratio(),
-        })
+
+        let branches = self.state_branches.read().await;
+        let entry = branches
+            .get(&key)
+            .ok_or_else(|| anyhow!("state branch '{}' disappeared during checkout", branch))?;
+        Ok(branch_info_from_entry(entry))
     }
 
     /// List all stored O(1) neural state branches (`GET /v1/state/branches`).
     pub async fn list_state_branches(&self) -> Vec<StateBranchInfo> {
         let branches = self.state_branches.read().await;
-        let mut out: Vec<StateBranchInfo> = branches
-            .values()
-            .map(|e| StateBranchInfo {
-                branch: e.branch.clone(),
-                model_name: e.model_name.clone(),
-                note: e.note.clone(),
-                steps_processed: e.snapshot.steps_processed,
-                arena_bytes: e.snapshot.memory_bytes(),
-                precision: e.snapshot.precision,
-                compression_ratio: e.snapshot.compression_ratio(),
-            })
-            .collect();
+        let mut out: Vec<StateBranchInfo> = branches.values().map(branch_info_from_entry).collect();
         out.sort_by(|a, b| a.branch.cmp(&b.branch));
         out
+    }
+
+    /// Snapshot the live [`bgustssm::DynamicContextProfiler`] evaluation against host memory pressure.
+    pub async fn context_profile_snapshot(&self, memory_pressure: Option<f32>) -> bgustssm::ContextProfileSnapshot {
+        let pressure = memory_pressure.unwrap_or_else(sample_host_memory_pressure);
+        let profiler = self.context_profiler.lock().await;
+        profiler.evaluate(pressure, 0)
+    }
+
+    /// Selectively compress and/or suspend idle neural state branches to disk and tune
+    /// cold `mmap` weight pages according to the live [`bgustssm::DynamicContextProfiler`].
+    pub async fn reap_idle_states(
+        &self,
+        memory_pressure: Option<f32>,
+        now_ms_override: Option<u64>,
+        suspend_dir_override: Option<&std::path::Path>,
+    ) -> Result<StateReapReport> {
+        let pressure = memory_pressure
+            .unwrap_or_else(sample_host_memory_pressure)
+            .clamp(0.0, 1.0);
+        let now_ms = now_ms_override.unwrap_or_else(now_unix_ms);
+        let dir = suspend_dir_override.unwrap_or(self.suspend_dir.as_path());
+
+        let profiler_snapshot = {
+            let profiler = self.context_profiler.lock().await;
+            profiler.clone()
+        };
+
+        let mut compressed_branches = 0usize;
+        let mut suspended_branches = 0usize;
+        let mut ram_freed_bytes = 0usize;
+
+        {
+            let mut branches = self.state_branches.write().await;
+            for entry in branches.values_mut() {
+                if entry.tier == StateResidencyTier::SuspendedDisk {
+                    continue;
+                }
+                let idle_secs = now_ms.saturating_sub(entry.last_accessed_unix_ms) / 1000;
+                let decision = profiler_snapshot.evaluate(pressure, idle_secs);
+                match decision.recommended_action {
+                    bgustssm::ContextAction::SuspendToDisk => {
+                        if let Some(snap) = entry.snapshot.take() {
+                            let before = snap.memory_bytes();
+                            let compact = if snap.precision == bgustssm::StatePrecision::F32 {
+                                snap.decompress()?
+                                    .compress(decision.recommended_precision, Some(42))
+                            } else {
+                                snap
+                            };
+                            let path = write_suspended_snapshot(dir, &entry.branch, &compact)?;
+                            entry.precision = compact.precision;
+                            entry.arena_bytes = compact.memory_bytes();
+                            entry.suspended_path = Some(path);
+                            entry.tier = StateResidencyTier::SuspendedDisk;
+                            ram_freed_bytes += before;
+                            suspended_branches += 1;
+                        }
+                    }
+                    bgustssm::ContextAction::CompressStateBf16
+                    | bgustssm::ContextAction::CompressStateFp16 => {
+                        if entry.tier == StateResidencyTier::HotRam {
+                            if let Some(snap) = entry.snapshot.take() {
+                                let before = snap.memory_bytes();
+                                let compact = snap
+                                    .decompress()?
+                                    .compress(decision.recommended_precision, Some(42));
+                                let after = compact.memory_bytes();
+                                entry.precision = compact.precision;
+                                entry.arena_bytes = after;
+                                entry.tier = StateResidencyTier::CompressedRam;
+                                entry.snapshot = Some(compact);
+                                ram_freed_bytes += before.saturating_sub(after);
+                                compressed_branches += 1;
+                            }
+                        }
+                    }
+                    bgustssm::ContextAction::TuneIdlePages
+                    | bgustssm::ContextAction::KeepActiveF32 => {}
+                }
+            }
+        }
+
+        let mut idle_pages_tuned = 0usize;
+        if pressure >= profiler_snapshot.config().idle_page_tune_pressure {
+            if let Some(ssm) = self.ssm_backend.read().await.clone() {
+                let model = ssm.model.lock().await;
+                idle_pages_tuned = model.tune_idle_pages(pressure >= 0.85);
+            }
+        }
+
+        Ok(StateReapReport {
+            memory_pressure: pressure,
+            compressed_branches,
+            suspended_branches,
+            ram_freed_bytes,
+            idle_pages_tuned,
+            context_profile: profiler_snapshot.evaluate(pressure, 0),
+        })
     }
 
     async fn chat_completion_native_ssm(
@@ -477,10 +796,14 @@ impl InferenceEngine {
         }
 
         let mut generated_ids = Vec::with_capacity(max_tokens);
-        for _ in 0..max_tokens {
-            generated_ids.push(next_tok);
-            let logits = model.forward_token(next_tok)?;
-            next_tok = sampler.sample(logits)?;
+        {
+            let mut profiler = self.context_profiler.lock().await;
+            for _ in 0..max_tokens {
+                generated_ids.push(next_tok);
+                let logits = model.forward_token(next_tok)?;
+                next_tok = sampler.sample(logits)?;
+                profiler.observe_step(logits, next_tok);
+            }
         }
         drop(model);
 
@@ -896,7 +1219,47 @@ mod tests {
         assert_eq!(committed_bf16.precision, bgustssm::StatePrecision::Bf16);
         assert_eq!(committed_bf16.arena_bytes * 2, committed.arena_bytes);
         assert!((committed_bf16.compression_ratio - 2.0).abs() < 1e-6);
+        assert_eq!(committed_bf16.tier, StateResidencyTier::CompressedRam);
         assert_eq!(engine.list_state_branches().await.len(), 2);
+
+        // Selective background suspension lifecycle: F32 HotRam -> CompressedRam -> SuspendedDisk -> auto-resume
+        let suspend_dir = dir.join("suspended");
+        let future_compress_ms = now_unix_ms() + 60_000; // 60s idle -> compress F32 "base" to BF16/FP16
+        let reap1 = engine
+            .reap_idle_states(Some(0.30), Some(future_compress_ms), Some(&suspend_dir))
+            .await
+            .unwrap();
+        assert_eq!(reap1.compressed_branches, 1);
+        assert_eq!(reap1.suspended_branches, 0);
+        assert!(reap1.ram_freed_bytes > 0);
+
+        let future_suspend_ms = now_unix_ms() + 300_000; // 300s idle -> suspend both branches to disk
+        let reap2 = engine
+            .reap_idle_states(Some(0.86), Some(future_suspend_ms), Some(&suspend_dir))
+            .await
+            .unwrap();
+        assert_eq!(reap2.suspended_branches, 2);
+        assert!(reap2.ram_freed_bytes > 0);
+        assert!(reap2.idle_pages_tuned > 0);
+        for b in engine.list_state_branches().await {
+            assert_eq!(b.tier, StateResidencyTier::SuspendedDisk);
+            assert_eq!(b.ram_bytes, 0);
+        }
+
+        // Transparent auto-resume on checkout_state_branch restores disk snapshot into O(1) arena
+        let resumed = engine.checkout_state_branch("base").await.unwrap();
+        assert_eq!(resumed.tier, StateResidencyTier::CompressedRam);
+        assert!(resumed.ram_bytes > 0);
+
+        // Re-commit exact F32 "base" before the bit-exact branch parity assertion below
+        {
+            let ssm = engine.ssm_backend.read().await.clone().unwrap();
+            let mut m = ssm.model.lock().await;
+            m.reset();
+            let _ = m.forward_token(1).unwrap();
+            let _ = m.forward_token(2).unwrap();
+        }
+        engine.commit_state_branch("base", Some("exact f32")).await.unwrap();
 
         // Branch A: step token 5 and record exact logits
         let logits_a = {

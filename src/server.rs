@@ -48,6 +48,12 @@ pub struct StateCheckoutRequest {
     pub branch: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct StateReapRequest {
+    /// Optional explicit memory pressure override (`0.0..=1.0`); defaults to live `/proc/meminfo`.
+    pub memory_pressure: Option<f32>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct OllamaGenerateRequest {
     pub model: String,
@@ -108,6 +114,8 @@ pub fn create_router(engine: Arc<InferenceEngine>) -> Router {
         .route("/v1/state/commit", post(state_commit_handler))
         .route("/v1/state/checkout", post(state_checkout_handler))
         .route("/v1/state/branches", get(state_branches_handler))
+        .route("/v1/state/reap", post(state_reap_handler))
+        .route("/v1/context/profile", get(context_profile_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/ws/models", get(ws_models_handler))
         .route("/api/tags", get(ollama_tags_handler))
@@ -207,6 +215,25 @@ async fn state_branches_handler(
     State(state): State<AppState>,
 ) -> Json<Vec<crate::engine::StateBranchInfo>> {
     Json(state.engine.list_state_branches().await)
+}
+
+async fn state_reap_handler(
+    State(state): State<AppState>,
+    body: Option<Json<StateReapRequest>>,
+) -> Result<Json<crate::engine::StateReapReport>, (StatusCode, String)> {
+    let pressure = body.and_then(|Json(r)| r.memory_pressure);
+    state
+        .engine
+        .reap_idle_states(pressure, None, None)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("State reap failed: {e}")))
+}
+
+async fn context_profile_handler(
+    State(state): State<AppState>,
+) -> Json<bgustssm::ContextProfileSnapshot> {
+    Json(state.engine.context_profile_snapshot(None).await)
 }
 
 async fn models_handler(State(state): State<AppState>) -> Json<Value> {
@@ -458,6 +485,34 @@ async fn ollama_generate_handler(
 }
 
 pub async fn run_server(engine: Arc<InferenceEngine>, port: u16) -> anyhow::Result<()> {
+    // Background selective suspension & idle page tuning reaper
+    let reaper_engine = Arc::clone(&engine);
+    let reaper_interval_secs: u64 = std::env::var("BGUST_STATE_REAPER_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15)
+        .max(1);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(reaper_interval_secs));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match reaper_engine.reap_idle_states(None, None, None).await {
+                Ok(rep) if rep.compressed_branches > 0 || rep.suspended_branches > 0 => {
+                    info!(
+                        "🧹 [bgustinfer] Background reaper: compressed={} suspended={} freed={} B idle_pages={}",
+                        rep.compressed_branches,
+                        rep.suspended_branches,
+                        rep.ram_freed_bytes,
+                        rep.idle_pages_tuned
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => warn!("⚠️ [bgustinfer] Background state reaper error: {e}"),
+            }
+        }
+    });
+
     let app = create_router(engine);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
 
